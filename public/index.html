@@ -7510,7 +7510,7 @@ function renderExportPng(preset){   // -> Promise<{blob,name}>; preset: "max" | 
       finally{ exportMul = 1; }
       // Brand mark, exported PNG only: colour glyph + wordmark (white "Gene", gradient "Maps") with a soft
       // dark drop shadow so it reads on dark land, on white sea and on heat colours alike. No box.
-      { const wg=off.getContext("2d"), ih=Math.round(OUT_W*0.0235), mg=Math.round(OUT_W*0.011);
+      { const wg=off.getContext("2d"), ih=Math.round(OUT_W*0.02115), mg=Math.round(OUT_W*0.011);
         let Wd=GM_MARK.word, light=false;
         if(Wd.complete && Wd.naturalWidth){
           const iw=0, wh=Math.round(ih*0.72), ww=Math.round(wh*Wd.naturalWidth/Wd.naturalHeight),
