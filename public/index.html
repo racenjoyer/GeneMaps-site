@@ -15,7 +15,13 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Sora:wght@500;600;700;800&display=block" rel="stylesheet">
-<style>html.fontsWait body{opacity:0;}body{transition:opacity .25s ease;}</style>
+<style>html.fontsWait body{opacity:0;}body{transition:opacity .25s ease;}
+
+#maxSlider,#minSlider{-webkit-appearance:none;appearance:none;height:10px;border-radius:6px;outline:none;margin:7px 0;cursor:pointer;border:1px solid rgba(255,255,255,.18);background:#2a3347}
+#maxSlider::-webkit-slider-thumb,#minSlider::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:16px;height:16px;border-radius:50%;background:#fff;border:2px solid #1a2233;box-shadow:0 1px 4px rgba(0,0,0,.5)}
+#maxSlider::-moz-range-thumb,#minSlider::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:#fff;border:2px solid #1a2233;box-shadow:0 1px 4px rgba(0,0,0,.5)}
+#maxSlider:disabled,#minSlider:disabled{opacity:.45;cursor:default}
+</style>
 <script>(function(){var d=document.documentElement;d.className+=' fontsWait';var done=false;function go(){if(done)return;done=true;d.className=d.className.replace(' fontsWait','');}
 try{Promise.all([document.fonts.load('400 14px Inter'),document.fonts.load('700 14px Inter'),document.fonts.load('600 14px Sora'),document.fonts.load('700 14px Sora')]).then(go,go);}catch(e){go();}
 setTimeout(go,1500);})();</script>
@@ -976,6 +982,8 @@ setTimeout(go,1500);})();</script>
           <input type="number" id="maxDist" value="0.200" step="0.001" min="0.001">
         </div>
       </div>
+      <div style="margin-top:6px"><label class="small">Max (blue) — drag, live</label><input type="range" id="maxSlider" min="0" max="0.6" step="0.001" value="0.2" style="width:100%"></div>
+      <div><label class="small">Min (red) — drag, live</label><input type="range" id="minSlider" min="0" max="0.6" step="0.001" value="0" style="width:100%"></div>
       <div class="checkrow"><input type="checkbox" id="autoScale"><label for="autoScale">Auto-scale from the data</label></div>
     </fieldset>
 
@@ -3196,6 +3204,106 @@ sourceSelect.addEventListener("change", ()=>{
   refreshDatasetNote();
 });
 
+
+/* ======================= live scale sliders ======================= */
+// Dragging Max/Min recolours the already-computed distance field (a table lookup per pixel, no IDW) so the map follows the
+// slider smoothly; ~350 ms after the last move the exact settled render replaces it (it also re-fades the far areas exactly).
+function __mkRaw(f,w,h,canvas){ return (f&&canvas&&canvas.width===w&&canvas.height===h)?{f,w,h,lo:state.minDist,hi:state.maxDist,atlas:!!S.atlas,img:null}:null; }
+const maxSl=$("maxSlider"), minSl=$("minSlider");
+function __fmtD(v){ return (+v).toFixed(4).replace(/0+$/,"").replace(/\.$/,"")||"0"; }
+function __syncSliders(){
+  if(!maxSl||!minSl) return;
+  const lo=+minDistInp.value||0, hi=(maxDistInp.value===""||isNaN(+maxDistInp.value))?0.05:+maxDistInp.value;
+  const top=Math.max(+maxSl.max, Math.ceil(Math.max(hi,lo)*10)/10);   // both bars always share the same scale, so the Min thumb can never sit to the right of the Max thumb
+  maxSl.max=minSl.max=top.toFixed(1);
+  maxSl.value=hi; minSl.value=lo;
+  maxSl.disabled=minSl.disabled=autoScale.checked||mapModeSelect.value==="closest";
+}
+function __recolorObj(hc,lo,hi,k0){
+  if(!hc||!hc.raw||hc.key!==k0) return false;
+  const r=hc.raw; if(r.atlas!==!!S.atlas) return false;
+  const cx=hc.canvas.getContext("2d"); if(!r.img||r.img.width!==r.w||r.img.height!==r.h) r.img=cx.createImageData(r.w,r.h);
+  const d32=new Uint32Array(r.img.data.buffer), lut=new Uint32Array(256);
+  for(let q=0;q<256;q++){ const a=r.atlas?atlasAlpha(q/255):255; lut[q]=((a<<24)|(RAMPX[q*3+2]<<16)|(RAMPX[q*3+1]<<8)|RAMPX[q*3])>>>0; }
+  const f=r.f, n=f.length, tol=(r.hi-r.lo)*0.003, farLo=r.hi-tol, farHi=r.hi+tol, inv=255/((hi-lo)||1e-9);   // cells sitting exactly at the old Max are the faded-out/unsampled ones: they follow the new Max
+  const W=r.w, H=r.h, __t0=performance.now();
+  if(!r.g){
+    // Done once per computed field (it does not depend on the slider): a far-valued cell squeezed between real values within 8px
+    // (rivers/lakes cut out of the land mask) is a thin gap, not a far region, so it is bridged with its neighbours' mean.
+    const g=new Float32Array(f); let u,a,c;
+    for(let y=0,k=0;y<H;y++){ for(let x=0;x<W;x++,k++){
+      const v=f[k]; if(!(v>=farLo && v<=farHi)) continue;
+      g[k]=NaN;   // far (faded-out/unsampled) unless a bridge below replaces it
+      a=NaN; c=NaN;
+      for(let d=1;d<=8;d++){ if(a!==a && x-d>=0){ u=f[k-d]; if(!(u>=farLo&&u<=farHi)) a=u; } if(c!==c && x+d<W){ u=f[k+d]; if(!(u>=farLo&&u<=farHi)) c=u; } }
+      if(a===a && c===c){ g[k]=(a+c)*0.5; continue; }
+      a=NaN; c=NaN;
+      for(let d=1;d<=8;d++){ if(a!==a && y-d>=0){ u=f[k-d*W]; if(!(u>=farLo&&u<=farHi)) a=u; } if(c!==c && y+d<H){ u=f[k+d*W]; if(!(u>=farLo&&u<=farHi)) c=u; } }
+      if(a===a && c===c) g[k]=(a+c)*0.5;
+    } }
+    r.g=g;
+  }
+  const gg=r.g;
+  for(let k=0;k<n;k++){ let v=gg[k]; if(v!==v) v=hi; let t=(v-lo)*inv; t=t<0?0:(t>255?255:t); d32[k]=lut[t|0]; }
+  cx.putImageData(r.img,0,0); __recolorObj.ms=performance.now()-__t0;
+  hc.key=heatKey();
+  return true;
+}
+function recolorHeat(lo,hi,k0){
+  const ok=__recolorObj(heatCache,lo,hi,k0);
+  if(ok){ heatCache.wide=null; SNAP=null; }
+  if(heatBg){ if(!__recolorObj(heatBg,lo,hi,k0)) heatBg=null; }
+  return ok;
+}
+let __slSettleT=null, __slHeld=false;
+function __slSettleSoon(ms){ clearTimeout(__slSettleT); __slSettleT=setTimeout(()=>{ __slSettleT=null; if(__slHeld) return; requestRender(false,true); },ms); }
+function onSlide(ev){
+  if(!state.hasResult || autoScale.checked) return;
+  let lo=parseFloat(minSl.value), hi=parseFloat(maxSl.value); if(isNaN(lo)) lo=0; if(isNaN(hi)) hi=0.05;   // (0 is a valid value: `||` turned a Max of 0 into 0.05)
+  if(ev&&ev.target===minSl && lo>=hi-0.002){ lo=hi-0.002; minSl.value=lo; }
+  if(ev&&ev.target===maxSl && hi<=lo+0.002){ hi=lo+0.002; maxSl.value=hi; }
+  // Everything happens right here, in one go: new scale -> caches re-keyed AND recoloured -> fast redraw. Nothing can render in between
+  // with a cache whose key no longer matches (that would fall back to the slow, blurry coarse recompute).
+  const k0=heatKey();
+  state.minDist=lo; state.maxDist=hi; if(S){ S.minDist=lo; S.maxDist=hi; }
+  minDistInp.value=__fmtD(lo); maxDistInp.value=__fmtD(hi);
+  clearTimeout(__slSettleT);   // the exact (heavy) redraw waits until the slider is released, never fires mid-drag
+  if(recolorHeat(lo,hi,k0)){ try{ gmSetTitles(); }catch(e){} requestRender(true); if(!__slHeld) __slSettleSoon(2500); }
+  else __slSettleSoon(150);
+}
+if(maxSl&&minSl){
+  maxSl.addEventListener("input",onSlide); minSl.addEventListener("input",onSlide);
+  for(const sl of [maxSl,minSl]){ sl.addEventListener("pointerdown",()=>{ __slHeld=true; clearTimeout(__slSettleT); });
+    const rel=()=>{ if(!__slHeld) return; __slHeld=false; __slSettleSoon(2500); };
+    sl.addEventListener("pointerup",rel); sl.addEventListener("pointercancel",rel); sl.addEventListener("blur",rel); sl.addEventListener("change",rel); }
+  // typed values obey the same rule as the sliders: Min can never reach Max (and Max never drops to Min)
+  minDistInp.addEventListener("change",()=>{ const m=parseFloat(minDistInp.value), M=parseFloat(maxDistInp.value); if(!isNaN(m)&&!isNaN(M)&&m>=M-0.002) minDistInp.value=__fmtD(Math.max(0,M-0.002)); });
+  maxDistInp.addEventListener("change",()=>{ const m=parseFloat(minDistInp.value), M=parseFloat(maxDistInp.value); if(!isNaN(m)&&!isNaN(M)&&M<=m+0.002) maxDistInp.value=__fmtD(m+0.002); });
+  [minDistInp,maxDistInp,autoScale,mapModeSelect].forEach(el=>el.addEventListener("change",()=>{ try{__syncSliders();}catch(e){} }));
+  __syncSliders();
+}
+
+
+
+/* ======================= slider bar colour (cosmetic: only restyles the two range inputs, never touches the map) ======================= */
+(function(){
+  const sls=[document.getElementById("maxSlider"),document.getElementById("minSlider")].filter(Boolean); if(!sls.length) return;
+  let raf=0;
+  function paint(){ raf=0; try{
+    for(const sl of sls){
+      const p=Math.max(0,Math.min(100,((+sl.value)-(+sl.min))/(((+sl.max)-(+sl.min))||1)*100)), N=12, st=[];
+      for(let i=0;i<=N;i++){ const q=Math.round(i/N*255); st.push("rgb("+RAMPX[q*3]+","+RAMPX[q*3+1]+","+RAMPX[q*3+2]+") "+(p*i/N).toFixed(2)+"%"); }
+      st.push("#2a3347 "+p.toFixed(2)+"%","#2a3347 100%");
+      sl.style.background="linear-gradient(to right,"+st.join(",")+") 0 0/100% 100% no-repeat";
+    } }catch(e){} }
+  const ask=()=>{ if(!raf) raf=requestAnimationFrame(paint); };
+  for(const sl of sls) sl.addEventListener("input",ask);
+  [minDistInp,maxDistInp,autoScale,mapModeSelect,generateBtn].forEach(el=>{ if(el) el.addEventListener("change",ask); });
+  if(generateBtn) generateBtn.addEventListener("click",()=>setTimeout(ask,50));
+  try{ __syncSliders=(function(o){ return function(){ o(); ask(); }; })(__syncSliders); }catch(e){}   // value set by code (Generate, region switch) also repaints the bars
+  ask();
+})();
+
 /* ======================= custom dataset ======================= */
 function customCoord(name){
   if(!custom.coords) return null;
@@ -3310,8 +3418,28 @@ function computeDistances(){
   const td=(v)=>{ if(!gvecs) return euclidean(target.vec,v); let m=Infinity; for(const g of gvecs){ const d=euclidean(g,v); if(d<m) m=d; } return m; };
   const __E=POP_VEC[118], __B=POP_VEC[203], __dEB=euclidean(__E,__B), __tE=td(__E), __tB=td(__B);
   // two real groups per anchor, never an averaged profile: the penalty for a group falls with its share along the same logistic curve used before (majority wins)
-  const auD=(pm)=>{ const W=x=>(1/(1+Math.exp(-7*(x-0.5)))-0.0293)/0.9414; const f=s=>__dEB*(1-W(s)); const eE=__tE+f(1-pm), eB=__tB+f(pm); return eB<eE?{d:eB,v:__B}:{d:eE,v:__E}; };
-  state.auD=auD;
+  // The European-Australian group of an anchor is the real subvariety of ITS state (Victoria anchors use Anglo-Australian_Victoria, WA anchors
+  // Anglo-Australian_Western_Australia, ...), not one generic vector: otherwise a "Who's Closer" between, say, Anglo-Australian_Victoria and an English
+  // sample painted the whole continent English, because the generic vector happens to sit nearer to England than to Victoria.
+  const __auSub=(lat,lon)=>{ let n;
+    if(lat<-39.3 && lon>143) n="Anglo-Australian_Tasmania";
+    else if(lon<129) n="Anglo-Australian_Western_Australia";
+    else if(lon<138 && lat>-26) n=(lon<133?"Anglo-Australian_Western_Australia":"Anglo-Australian_Queensland");   // Northern Territory: no own subvariety, nearest neighbour state
+    else if(lon<141 && lat<=-26) n="Anglo-Australian_South_Australia";
+    else if(lat>-29) n="Anglo-Australian_Queensland";
+    else if((lat<-36.6 && lon<150) || (lat<-34.1 && lon<=146)) n="Anglo-Australian_Victoria";
+    else n="Anglo-Australian_New_South_Wales";
+    const i=POP_NAMES.indexOf(n); return i<0?__E:POP_VEC[i]; };
+  // "Who's Closer": which group an anchor shows must not depend on the first target (it used to, so the map changed with the order of the targets and
+  // flipped patches arbitrarily). The majority group of the place decides; and Aboriginal places only take the Aboriginal vector when one of the
+  // targets is actually Aboriginal-like, otherwise they stay with the European-Australian vector instead of painting arbitrary spots.
+  // a small Aboriginal share (< ~20%) barely changes the European-Australian reading: without this damping, the real city samples (no penalty) stood out as red
+  // lumps among anchors that carried a penalty for 5-15% shares
+  const __auLow=pm=>{ const t=Math.max(0,Math.min(1,pm/0.25)); return t*t*(3-2*t); };
+  state.auLow=__auLow;
+  const auD=(pm,lat,lon)=>{ const Ev=(lat===undefined)?__E:__auSub(lat,lon), tE=(Ev===__E)?__tE:td(Ev);
+    const W=x=>(1/(1+Math.exp(-7*(x-0.5)))-0.0293)/0.9414; const f=s=>__dEB*(1-W(s)); const eE=tE+__auLow(pm)*f(1-pm), eB=__tB+f(pm); return eB<eE?{d:eB,v:__B}:{d:eE,v:Ev}; };
+  state.auD=auD; state.auDEB=__dEB;
   const pts=[]; let excluded=0;
   const v=state.region.view, la0=v[0], lo0=v[1], la1=v[2], lo1=v[3], pad=12;
 
@@ -3360,7 +3488,7 @@ function computeDistances(){
       // (Greenland east coast = Greenlander_East), so it still blocks Iceland without becoming a phantom winner.
       const an=(an0.empty && an0.like && S.mode==="closest") ? {from:an0.like, lat:an0.lat, lon:an0.lon} : an0;
       if(an.empty){ emptyAn.push(an); continue; }
-      if(an.pm!==undefined){ const r=auD(an.pm); pts.push({name:an.nm||"~anchor", anchor:true, ghost:false, gk:an.gk, own:false, dist:r.d, vec:r.v, lat:an.lat, lon:an.lon}); continue; }
+      if(an.pm!==undefined){ const r=auD(an.pm,an.lat,an.lon); pts.push({name:an.nm||"~anchor", anchor:true, ghost:false, gk:an.gk, own:false, dist:r.d, vec:r.v, lat:an.lat, lon:an.lon, auPm:an.pm, auE:__auSub(an.lat,an.lon)}); continue; }
       let avec;
       if(an.vi!==undefined) avec=BR_VECS[an.vi];
       else { const src=POP_NAMES.indexOf(an.from); if(src<0) continue; avec=POP_VEC[src]; }
@@ -3544,6 +3672,7 @@ function computeDistances(){
   } else {
     state.minDist=S.minDist; state.maxDist=S.maxDist;
   }
+  try{ __syncSliders(); }catch(e){}
   return true;
 }
 
@@ -3818,6 +3947,9 @@ for(const r of ["world","southamerica"]) HEAT_ANCHORS[r]=(HEAT_ANCHORS[r]||[]).c
 // (European-Australian and Aboriginal reference vectors) and a target is as near as its nearest group that is actually present (see auD).
 const AX_PM=[0.0, 0.02, 0.04, 0.06, 0.08, 0.1, 0.12, 0.14, 0.16, 0.18, 0.2, 0.22, 0.24, 0.26, 0.28, 0.3, 0.32, 0.34, 0.36, 0.38, 0.4, 0.42, 0.46, 0.48, 0.6, 0.7, 0.72, 0.78, 0.84, 0.86, 0.88, 0.9, 0.92, 0.94, 0.96];
 const AX_ANCHORS=[[-29.24,137.72,14,42],[-28.78,138.49,14,42],[-29.22,140.69,14,54],[-27.28,140.34,14,53],[-27.25,134.55,14,101],[-27.26,139.2,14,53],[-27.9,137.16,14,56],[-27.17,136.2,14,56],[-31.03,138.46,14,36],[-30.92,140.61,14,53],[-29.11,133.8,14,45],[-29.3,135.21,14,26],[-31.02,137.0,14,23],[-31.71,133.2,14,47],[-32.96,140.54,14,49],[-30.13,137.0,14,22],[-31.97,140.18,14,49],[-31.77,138.65,14,27],[-32.33,136.7,14,42],[-30.11,135.52,14,41],[-30.59,134.46,14,50],[-31.0,131.46,14,57],[-30.98,130.05,14,57],[-31.62,134.76,14,40],[-20.0,124.89,12,88],[-19.64,123.88,12,88],[-19.96,121.88,12,51],[-19.56,135.01,25,40],[-19.94,132.51,25,57],[-22.07,135.68,25,57],[-21.58,134.3,25,41],[-20.29,136.47,25,57],[-19.01,133.94,25,41],[-18.94,136.87,25,57],[-17.65,137.32,25,42],[-18.59,135.22,25,47],[-19.84,134.21,25,40],[-21.05,130.88,28,47],[-21.55,132.49,28,57],[-20.36,130.15,28,47],[-19.02,130.93,28,57],[-22.22,133.72,28,41],[-23.64,136.17,28,57],[-21.8,129.7,28,56],[-22.93,131.03,28,57],[-22.07,137.08,28,57],[-24.61,133.5,30,45],[-24.78,135.32,30,39],[-25.17,134.6,30,39],[-25.21,132.41,30,44],[-24.94,131.02,30,36],[-24.27,132.32,30,44],[-23.65,129.56,30,57],[-24.18,131.13,30,36],[-25.79,130.01,30,57],[-25.17,137.53,30,101],[-28.53,126.35,19,50],[-28.51,128.27,19,30],[-27.93,125.44,19,46],[-27.14,124.85,19,37],[-27.36,127.29,19,101],[-27.23,122.43,19,46],[-27.95,123.85,19,57],[-26.57,119.63,19,57],[-25.38,122.38,19,57],[-26.7,121.62,19,46],[-25.2,124.37,19,46],[-15.31,134.06,28,52],[-16.99,136.74,28,42],[-15.61,133.0,28,52],[-13.49,132.79,28,42],[-13.52,133.69,28,74],[-13.77,135.78,28,33],[-15.39,135.45,28,57],[-24.67,125.2,31,46],[-26.06,126.99,31,45],[-24.92,126.83,31,54],[-26.56,125.38,31,65],[-26.27,127.93,31,45],[-24.38,128.35,31,57],[-14.92,129.84,26,40],[-15.9,130.55,26,57],[-17.47,131.29,26,57],[-17.88,129.5,26,57],[-14.87,131.4,26,38],[-29.56,121.97,15,42],[-29.05,128.55,15,30],[-29.37,125.69,15,50],[-30.11,123.16,15,14],[-29.68,121.08,15,26],[-20.45,126.26,28,52],[-20.26,128.26,28,52],[-19.5,126.85,28,29],[-18.5,128.31,28,42],[-17.13,128.17,28,34],[-19.0,127.58,28,42],[-17.67,124.69,25,52],[-17.14,125.67,25,52],[-18.3,123.6,25,44],[-18.78,125.2,25,57],[-19.03,126.47,25,29],[-30.13,132.63,27,101],[-28.17,129.23,27,33],[-29.24,131.0,27,41],[-28.27,132.71,27,101],[-29.67,130.25,27,41],[-14.97,126.01,20,38],[-16.49,128.47,20,60],[-15.54,127.1,20,57],[-14.86,125.22,20,38],[-26.9,133.21,31,101],[-27.04,131.2,31,57],[-27.49,129.22,31,33],[-30.21,121.19,4,26],[-30.23,123.02,4,14],[-30.79,125.17,4,39],[-30.42,126.49,4,57],[-30.52,124.39,4,39],[-26.17,117.78,23,35],[-25.43,117.66,23,33],[-24.51,119.73,23,53],[-25.3,118.93,23,53],[-32.13,123.89,9,53],[-31.93,124.99,9,53],[-31.84,127.31,9,57],[-32.09,121.71,9,57],[-15.27,144.94,13,51],[-11.05,142.61,13,101],[-13.68,142.76,13,67],[-21.77,115.52,6,57],[-23.32,115.0,6,28],[-22.53,116.82,6,57],[-31.15,141.88,2,42],[-24.89,138.81,14,44],[-23.8,141.88,14,57],[-24.9,140.48,14,41],[-24.58,139.68,14,41],[-27.83,142.65,6,48],[-28.56,143.38,6,41],[-28.69,144.22,6,41],[-28.73,141.75,6,54],[-27.34,143.89,7,56],[-25.64,145.09,7,52],[-26.43,142.81,7,45],[-26.15,143.75,7,36],[-21.24,146.66,6,54],[-20.21,145.97,6,57],[-19.72,144.74,6,41],[-25.58,143.25,5,36],[-25.18,142.53,5,39],[-26.09,141.02,5,57],[-17.7,140.72,22,45],[-17.32,141.6,22,45],[-23.35,139.32,17,57],[-25.81,147.39,5,50],[-26.89,147.67,5,47],[-26.4,148.54,5,47],[-23.51,147.65,3,41],[-24.99,149.12,3,47],[-24.06,148.31,3,41],[-25.62,116.07,24,81],[-24.75,116.53,24,81],[-22.24,147.83,3,49],[-22.85,149.29,3,39],[-22.39,146.8,3,49],[-30.91,143.35,22,40],[-31.78,143.6,22,43],[-31.04,144.19,22,37],[-32.97,143.85,22,51],[-22.51,142.35,4,41],[-21.88,142.96,4,41],[-22.05,145.43,4,38],[-23.05,145.82,4,50],[-18.21,122.68,16,39],[-18.97,122.33,16,39],[-17.13,143.92,8,57],[-27.99,145.85,19,57],[-31.97,145.3,8,48],[-31.01,144.96,8,37],[-33.4,120.93,2,39],[-33.29,122.42,2,57],[-24.47,114.2,10,51],[-23.89,115.12,10,28],[-12.42,133.42,28,94],[-25.85,117.11,20,33],[-27.07,116.3,20,57],[-30.0,145.29,18,44],[-30.24,144.39,18,39],[-26.14,146.37,7,50],[-23.88,143.91,3,57],[-19.93,143.89,6,41],[-20.87,144.25,6,44],[-21.33,145.07,6,38],[-26.81,150.56,4,53],[-18.07,138.91,21,40],[-18.56,143.72,4,57],[-28.41,119.25,0,57],[-28.39,121.0,7,57],[-30.91,119.48,1,36],[-31.01,120.77,6,43],[-28.29,147.94,11,57],[-13.1,135.65,32,33],[-24.79,145.8,3,52],[-28.48,116.89,18,48],[-24.81,150.1,3,47],[-33.66,142.01,5,57],[-20.57,142.93,4,54],[-26.4,114.78,6,57],[-34.87,141.8,2,57],[-37.35,148.51,2,47],[-34.04,143.71,4,51],[-29.79,148.24,14,50],[-20.7,147.71,3,46],[-33.63,145.45,5,37],[-29.95,146.98,24,57],[-28.46,150.29,4,56],[-25.24,151.17,4,42],[-29.32,149.46,12,48],[-13.14,131.65,7,51],[-36.42,148.89,2,43],[-32.8,147.12,10,40],[-31.57,146.88,10,45],[-21.12,116.96,7,57],[-28.28,117.96,9,50],[-27.21,117.95,4,50],[-30.33,149.56,8,48],[-27.48,151.52,3,49],[-14.09,130.0,32,70],[-35.23,144.01,2,46],[-31.46,149.46,6,37],[-27.83,114.69,3,57],[-33.13,119.16,1,43],[-34.16,144.89,5,37],[-37.91,146.88,1,37],[-42.45,145.89,5,39],[-22.82,150.12,3,39],[-31.3,147.81,9,30],[-29.69,152.79,4,41],[-17.83,145.28,4,42],[-32.07,152.04,4,37],[-33.68,120.16,2,39],[-30.31,117.88,2,45],[-30.87,148.26,20,30],[-30.92,150.91,7,36],[-24.17,151.31,3,50],[-36.6,141.4,1,45],[-28.44,115.76,5,50],[-35.94,148.09,3,44],[-35.72,139.76,3,36],[-35.23,144.98,3,41],[-29.44,151.18,6,37],[-42.2,146.67,3,39],[-32.6,149.74,4,40],[-33.92,147.05,4,36],[-35.85,142.99,1,47],[-31.98,150.65,4,28],[-29.4,116.47,2,40],[-34.48,140.28,1,44],[-26.4,151.62,3,48],[-30.44,151.95,4,38],[-32.47,148.84,9,31],[-34.42,148.56,3,38],[-34.42,149.58,2,42],[-34.59,116.3,2,37],[-35.01,145.81,5,30],[-37.53,141.96,1,37],[-28.84,152.28,4,41],[-30.13,116.95,4,40],[-36.4,143.89,1,39],[-21.16,148.75,3,53],[-33.54,135.39,2,42],[-36.2,140.51,1,37],[-33.72,139.04,1,37],[-25.58,152.52,3,38],[-34.02,119.08,2,43],[-36.82,149.71,2,43],[-30.54,115.49,2,34],[-14.65,132.17,15,67],[-11.55,130.97,32,78],[-13.6,141.77,33,81],[-34.42,139.36,1,37],[-43.25,146.51,5,35],[-32.74,134.62,1,37],[-31.2,151.75,4,37],[-33.11,148.9,3,31],[-34.69,137.69,2,38],[-36.85,143.02,1,46],[-24.97,152.01,3,38],[-32.82,147.98,7,29],[-35.76,147.16,2,45],[-22.4,113.94,2,57],[-35.37,140.52,1,40],[-35.46,146.23,1,30],[-38.19,142.37,1,36],[-41.88,147.44,2,39],[-32.97,136.08,1,42],[-35.46,149.57,2,42],[-41.15,145.03,9,21],[-32.15,134.1,13,37],[-29.63,151.92,4,37],[-32.23,147.95,12,29],[-27.01,152.45,2,40],[-36.83,146.99,1,51],[-31.47,150.39,8,28],[-34.63,117.51,2,30],[-32.6,151.11,4,37],[-34.47,135.58,2,45],[-31.63,148.7,8,37],[-36.98,140.53,1,37],[-32.77,118.23,2,43],[-36.32,144.72,2,39],[-38.22,143.13,1,36],[-35.14,150.39,3,42],[-35.82,137.16,1,57],[-33.32,150.2,4,37],[-19.85,147.22,4,46],[-34.71,118.26,2,36],[-37.97,146.11,1,36],[-36.05,145.58,1,41],[-34.59,146.7,7,36],[-37.28,145.61,1,40],[-28.04,152.81,2,42],[-32.13,138.22,7,27],[-41.32,145.42,5,21],[-14.65,141.79,29,30],[-32.02,118.73,2,43],[-30.52,116.21,7,25],[-31.42,152.49,3,37],[-41.06,147.66,2,40],[-33.88,147.98,3,38],[-32.72,138.19,2,25],[-30.88,118.72,1,36],[-34.13,115.67,1,37],[-13.02,143.21,30,38],[-32.84,139.04,4,40],[-33.93,117.06,3,28],[-37.85,143.84,1,38],[-33.6,136.96,1,45],[-34.01,117.62,7,28],[-34.07,150.4,2,37],[-29.51,115.64,5,40],[-12.5,131.2,7,31],[-31.02,116.28,2,25],[-18.66,146.07,4,54],[-32.16,116.76,2,34],[-33.05,116.79,1,41],[-15.27,141.82,33,52],[-40.39,148.22,9,41],[-16.31,145.29,5,44],[-34.82,147.67,5,46],[-37.84,140.59,1,40],[-32.02,117.45,5,34],[-35.2,139.22,3,36],[-37.33,144.63,0,43],[-31.11,117.09,3,39],[-13.15,131.05,13,51],[-33.15,115.92,1,41],[-12.54,142.27,34,34],[-17.64,138.75,32,40],[-33.8,137.9,1,43],[-17.11,145.77,5,42],[-30.71,152.78,4,37],[-41.46,146.16,3,36],[-28.79,153.27,3,42],[-39.87,143.98,1,57],[-32.62,137.69,11,25],[-16.56,139.34,30,57],[-31.77,116.08,2,37],[-34.51,138.47,1,38],[-38.49,145.55,1,36],[-43.09,147.24,2,18],[-26.32,152.93,1,40],[-35.49,138.36,1,43],[-33.57,151.07,0,40],[-23.73,133.86,11,79],[-42.73,147.29,6,18],[-31.95,141.48,5,42],[-10.49,105.62,0,57],[-30.56,136.88,3,22],[-29.02,134.76,9,26],[-12.08,96.84,0,57],[-38.25,144.68,0,43],[-12.63,141.88,11,34],[-12.47,130.85,2,31]].map(p=>({pm:AX_PM[p[2]],lat:p[0],lon:p[1],nm:"~au",gk:p[3]}));
+// The share is smoothed over neighbouring anchors (gaussian, sigma 1.2 deg): one anchor per ~1.4 deg with its own raw LGA value left isolated red/blue
+// lumps in the heat (each anchor dominates a small plateau), most visible from far away. Mixed/Aboriginal-majority regions keep their shape.
+{ const __a=AX_ANCHORS, __s=__a.map(a=>{ let sw=0,sp=0; for(const b of __a){ const dx=(a.lon-b.lon)*Math.cos(a.lat*Math.PI/180), dy=a.lat-b.lat, d2=dx*dx+dy*dy; if(d2>16) continue; const w=Math.exp(-d2/(2*1.2*1.2)); sw+=w; sp+=w*b.pm; } return sp/sw; }); __a.forEach((a,i)=>{ a.pm=__s[i]; }); }
 NEWBR.add("~au");   // census-field anchors are heat-only: they must not change the kernel spacing/coverage of the rest of the world
 // Border helpers (heat-only, copy the real Baja California / Sonora samples): keep the Californian/Arizonan heat from leaking down the peninsula and into the Sonoran desert
 const MXB_ANCHORS=[["Mexico_BajaCalifornia",32.45,-117.0],["Mexico_BajaCalifornia",32.55,-116.3],["Mexico_BajaCalifornia",32.6,-115.5],["Mexico_BajaCalifornia",31.85,-116.6],["Mexico_BajaCalifornia",31.9,-115.6],["Mexico_BajaCalifornia",31.2,-115.5],["Mexico_BajaCalifornia",31.0,-114.8],["Mexico_BajaCalifornia",30.3,-115.1],["Mexico_BajaCalifornia",29.2,-114.2],["Mexico_BajaCaliforniaSur",27.9,-113.4],["Mexico_BajaCaliforniaSur",27.0,-112.4],["Mexico_BajaCaliforniaSur",25.8,-111.6],["Mexico_Sonora",32.3,-114.8],["Mexico_Sonora",31.8,-113.6],["Mexico_Sonora",31.5,-112.4],["Mexico_Sonora",31.3,-111.0]].map(p=>({from:p[0],lat:p[1],lon:p[2],nm:"~mx"}));
@@ -5668,7 +5800,7 @@ let renderQueued=false;
 // frame. Any non-gesture redraw (settings, new result, resize...) bumps heatEpoch, which
 // invalidates it; only the gesture-settle paths pass keep=true.
 let heatEpoch=0, heatCache=null, heatBg=null, heatCapture=null, bgTimer=null;
-function heatKey(){ return heatEpoch+"|"+(state.region&&state.region.id)+"|"+S.mode+"|"+state.points.length+"|"+(state.targetSamples?state.targetSamples.length:0)+"|"+(S.atlas?"A":"")+(RAMPX===RAMP_V?"V":""); }
+function heatKey(){ return heatEpoch+"|"+(state.region&&state.region.id)+"|"+S.mode+"|"+state.points.length+"|"+(state.targetSamples?state.targetSamples.length:0)+"|"+(S.atlas?"A":"")+(RAMPX===RAMP_V?"V":"")+"|"+state.minDist+"~"+state.maxDist; }
 // The settled (full-detail) redraw blocks the page for a moment (up to a second or more on heavy modes like Who's Closer),
 // so it starts a short beat after the LAST pan/zoom input instead of straight away: quick back-to-back gestures no longer
 // each trigger it, and any new gesture cancels the pending one. The final image is identical.
@@ -5792,7 +5924,7 @@ function render0(fast){
       else if(__shownRegion===state.region.id){ /* regenerating in the same region: leave the previous picture up until the new sharp one is ready, so there is a single change */ }
       else { __landOnly=true; try{ drawScene(ctx, s.w, s.h, view.scale, 1e6, m, 8, true); } finally { __landOnly=false; } }   // new region with nothing to show yet: just the grey land shape; the sliced job paints the heat once, sharp, with no blurry steps in between
     }
-    if(__haveHeat && !bgFresh(s.w,s.h)) startBgJob(s.w,s.h,m,heatKey());   // with nothing cached the backdrop waits until the sharp image is done (it only competed with it for CPU)
+    if(!(S.mode==="closest" && state.targetSamples && state.targetSamples.length>=4) && __haveHeat && !bgFresh(s.w,s.h)) startBgJob(s.w,s.h,m,heatKey());   // with nothing cached the backdrop waits until the sharp image is done (it only competed with it for CPU)
     startHeatJob(s.w, s.h, view.scale, 90e6*worldMult*bigRegionMult*bandMult*closestMult, m, 2);
     return;
   }
@@ -5807,8 +5939,8 @@ function render0(fast){
     bgTimer=setTimeout(()=>{
       bgTimer=null;
       const key=heatKey(); if(!heatCache || heatCache.key!==key) return;
-      if(!bgFresh(s.w,s.h)) startBgJob(s.w,s.h,m,key);
-      if(heatAsyncPossible()) startMarginJob(s.w,s.h,view.scale,90e6*worldMult*bigRegionMult*bandMult*closestMult,m,2);
+      if(!(S.mode==="closest" && state.targetSamples && state.targetSamples.length>=4) && !bgFresh(s.w,s.h)) startBgJob(s.w,s.h,m,key);
+      if(heatAsyncPossible() && S.mode!=="closest") startMarginJob(s.w,s.h,view.scale,90e6*worldMult*bigRegionMult*bandMult*closestMult,m,2);
     },300);
   }
 }
@@ -6065,7 +6197,7 @@ function __requeue(step,v){
   __mcQ.push(step); __mc.port2.postMessage(0);
 }
 const __WK={ ws:null, n:0, ready:0, ok:true, cur:null, seq:0, starting:false, off:/[?&]nowk\b/.test(location.search), nb:/[?&]nb=(\d+)/.test(location.search)?+RegExp.$1:0 };
-function __wkNames(){ return [afrSide,canSide,neighbourMould0,isUSWorld,neighbourMouldMap,buildFieldGen,edgeWarp,_vn,_eh,hispH,hispInit,hispCountryOf,hispOwns,excludeFactor,hispSuppress,domWarp,islandOfPoint,islandOf,canonIsl,buildRegionIslandRings,worldY,mercY,heatGroup,buildFieldWorldGen,ptInRing]; }
+function __wkNames(){ return [afrSide,canSide,neighbourMould0,isUSWorld,neighbourMouldMap,buildFieldGen,edgeWarp,_vn,_eh,hispH,hispInit,hispCountryOf,hispOwns,excludeFactor,hispSuppress,domWarp,islandOfPoint,islandOf,canonIsl,buildRegionIslandRings,worldY,mercY,heatGroup,buildFieldWorldGen,ptInRing,buildFieldMulti]; }
 function __wkConsts(){ return {COUNTRY_RINGS,AFR_POLY,CAN_ISL,MAC_CAN_ISL,MAX_LAT,EXCLUDE_FADE_DEG,WARP_AMP,EDGE_NOISE_AMP,NB_STRETCH,NB_RANGE,NB_STRETCH_US,NB_RANGE_US,US_BOX,REACH_OVERRIDE,EXCLUSIVE_LAND,MANUAL_LAND_ASSIGN,CONFINE_TO_OWN_LAND,HISPbox:HISP.box,HISPres:HISP.res}; }
 function __wkSrc(){
   const names=Object.keys(__wkConsts()).filter(k=>!/^HISP/.test(k));
@@ -6075,11 +6207,12 @@ function __wkSrc(){
   t+='const __nmL=[]; function __same(a,b,n){ for(let i=0;i<n;i++) if(a[i]!==b[i]) return false; return true; }\n'
    +'function neighbourMould(px,py,n,KX,preach2){ for(let q=0;q<__nmL.length;q++){ const e=__nmL[q]; if(e.n===n && e.KX===KX && __same(e.px,px,n) && __same(e.py,py,n) && __same(e.pr,preach2,n)) return e.v; }\n'
    +'  const v=neighbourMould0(px,py,n,KX,preach2); __nmL.push({n,KX,px:Float64Array.from(px),py:Float64Array.from(py),pr:Float64Array.from(preach2),v}); if(__nmL.length>48) __nmL.shift(); return v; }\n';
-  t+='function* buildFieldMulti(){ throw new Error("multi"); }\nfunction* yieldNow(){}\n';
+  t+='function* yieldNow(){}\n';
   t+='onmessage=function(e){ const m=e.data;\n if(m.init){ const C=m.C; '+names.map(k=>k+'=C.'+k+';').join(' ')+' HISP.box=C.HISPbox; HISP.res=C.HISPres; postMessage({ready:1}); return; }\n'
    +' try{ if(m.a){ __A={id:m.id,a:m.a,V:m.V}; } if(m.cl){ __clC=m.cl; } if(!__A||__A.id!==m.id) throw new Error("payload");\n'
    +'  const V=__A.V; S={power:V.power,reach:V.reach,smooth:V.smooth}; state={macQuadCount:V.macQuadCount,maxDist:V.maxDist,region:V.region,spacing:V.spacing}; PROJ=V.PROJ; KX=V.KX; HEAT_HFAC=V.HEAT_HFAC; EDGE_FINE=V.EDGE_FINE; EDGE_MID=V.EDGE_MID; __bLo=m.lo; __bHi=m.hi;\n'
    +'  const a=__A.a; a.cl=__clC; const T0=performance.now();\n'
+   +'  if(a.multi){ const K=a.cl.K; let fs; if(a.cl.lm){ const it2=buildFieldWorldGen(a.cl,a.gw,a.gh,a.x0,a.y0,a.dxw,a.dyw,a.mask,true); let r2=it2.next(); while(!r2.done) r2=it2.next(); fs=r2.value; } else fs=buildFieldMulti(a.cl,a.gw,a.gh,a.x0,a.y0,a.dxw,a.dyw,a.mask); const rn=(m.hi-m.lo)*a.gw, o=new Float32Array(K*rn); for(let q=0;q<K;q++) o.set(fs[q].subarray(m.lo*a.gw,m.hi*a.gw),q*rn); postMessage({id:m.id,k:m.k,rows:o,ms:Math.round(performance.now()-T0)},[o.buffer]); return; }\n'
    +'  const it=a.cl.lm ? buildFieldWorldGen(a.cl,a.gw,a.gh,a.x0,a.y0,a.dxw,a.dyw,a.mask,false) : buildFieldGen(a.cl,a.gw,a.gh,a.x0,a.y0,a.dxw,a.dyw,a.mask); let r=it.next(); while(!r.done) r=it.next();\n'
    +'  const f=r.value, o=new Float32Array((m.hi-m.lo)*a.gw); o.set(f.subarray(m.lo*a.gw,m.hi*a.gw)); postMessage({id:m.id,k:m.k,rows:o,ms:Math.round(performance.now()-T0)},[o.buffer]);\n'
    +' }catch(err){ postMessage({id:m.id,k:m.k,err:String(err&&err.stack||err)}); } };\n';
@@ -6114,7 +6247,8 @@ function __wkMsg(e){
   p.parts[m.k]=m.rows; (p.wms=p.wms||[])[m.k]=m.ms; p.left--;
   if(p.next<p.bands.length && !p.dead){ try{ __wkSend(e.target,p,p.next++,false); }catch(err){ p.failed=true; p.done=true; __WK.cur=null; if(p.cb) p.cb(); return; } }
   if(p.left===0){
-    const out=p.field; for(let k=0;k<p.bands.length;k++){ out.set(p.parts[k],p.bands[k][0]*p.gw); }
+    if(p.multi){ const K=p.K, gw=p.gw; for(let k=0;k<p.bands.length;k++){ const lo=p.bands[k][0], rn=(p.bands[k][1]-lo)*gw, part=p.parts[k]; for(let q=0;q<K;q++) p.fields[q].set(part.subarray(q*rn,(q+1)*rn),lo*gw); } }
+    else { const out=p.field; for(let k=0;k<p.bands.length;k++){ out.set(p.parts[k],p.bands[k][0]*p.gw); } }
     p.done=true; p.ms=Math.round(performance.now()-p.t0);  __WK.cur=null; if(p.cb) p.cb();
   }
 }
@@ -6127,20 +6261,32 @@ function __wkBands(mask,gw,gh,n){
 }
 const __wkIds=new WeakMap(); let __wkIdN=0;
 function __wkClId(cl){ let i=__wkIds.get(cl); if(i===undefined){ i=++__wkIdN; __wkIds.set(cl,i); } return i; }
-function __wkDispatch(cl,gw,gh,x0,y0,dxw,dyw,mask){
+function __wkDispatch(cl,gw,gh,x0,y0,dxw,dyw,mask,multi){
   const ws=__WK.ws; if(!ws || __WK.ready<ws.length) return null;
   if(__WK.cur && !__WK.cur.done){ const c=__WK.cur; if(c.job && c.job.cancelled){ c.dead=true; if(c.cb) c.cb(); __WK.cur=null; } else return null; }
   const nb=__WK.nb||Math.min(40,ws.length*5), bands=__wkBands(mask,gw,gh,nb), id=++__WK.seq;
   const R=state.region||{};
   const V={power:S.power,reach:S.reach,smooth:S.smooth,macQuadCount:state.macQuadCount,maxDist:state.maxDist,spacing:state.spacing,region:{id:R.id,c:R.c,grid:R.grid,islands:R.islands},PROJ,KX,HEAT_HFAC,EDGE_FINE,EDGE_MID};
-  const p={t0:performance.now(),id,gw,gh,bands,parts:new Array(bands.length),left:bands.length,next:0,done:false,dead:false,failed:false,cb:null,field:new Float32Array(gw*gh).fill(state.maxDist),
-    a:{gw,gh,x0,y0,dxw,dyw,mask},V,cl,clId:__wkClId(cl),job:__sliceJob};
+  const p={t0:performance.now(),id,gw,gh,bands,parts:new Array(bands.length),left:bands.length,next:0,done:false,dead:false,failed:false,cb:null,field:multi?null:new Float32Array(gw*gh).fill(state.maxDist),multi:!!multi,K:multi?cl.K:0,fields:multi?Array.from({length:cl.K},()=>new Float32Array(gw*gh).fill(state.maxDist)):null,
+    a:{gw,gh,x0,y0,dxw,dyw,mask,multi:!!multi},V,cl,clId:__wkClId(cl),job:__sliceJob};
   __WK.cur=p;
   try{ const m0=Math.min(ws.length,bands.length); for(let i=0;i<m0;i++) __wkSend(ws[i],p,p.next++,true); }
   catch(e){ console.log('WKSEND',String(e)); __WK.ok=false; __wkKill(); return null; }
   return p;
 }
 function* __yieldWk(p){ const sc=__sliceCtx; __sliceCtx=null; if(sc){ state.spacing=sc.oSp; S.reach=sc.oReach; HEAT_HFAC=1; } yield {wk:p}; if(sc){ state.spacing=sc.sp; S.reach=sc.reach; HEAT_HFAC=sc.hfac; __sliceCtx=sc; } }
+function* bfSlicedMulti(cl,gw,gh,x0,y0,dxw,dyw,mask){
+  if(__sliceJob && __WK.ok && !__WK.off && state.region && !state.region.grid && !state.region.islands && gw*gh>=60000){
+    if(!__WK.ws) __wkStart();
+    const p=__wkDispatch(cl,gw,gh,x0,y0,dxw,dyw,mask,true);
+    if(p){
+      const t0=performance.now();
+      while(!p.done && !p.dead) yield* __yieldWk(p);
+      if(p.done && !p.failed){ PERF.wk=(PERF.wk||0)+Math.round(performance.now()-t0); return p.fields; }
+    }
+  }
+  return cl.lm ? buildFieldWorld(cl,gw,gh,x0,y0,dxw,dyw,mask,true) : buildFieldMulti(cl,gw,gh,x0,y0,dxw,dyw,mask);
+}
 function* bfSliced(cl,gw,gh,x0,y0,dxw,dyw,mask){
   if(__sliceJob && __WK.ok && !__WK.off && !cl.pvFlat && state.region && !state.region.grid && !state.region.islands && gw*gh>=60000){
     if(!__WK.ws) __wkStart();
@@ -6158,8 +6304,8 @@ setTimeout(()=>{ try{ __wkStart(); }catch(e){} },1500);
 window.__WKD=()=>({log:__WK.log,ok:__WK.ok,ready:__WK.ready,n:__WK.n,seq:__WK.seq});
 
 function heatSigNow(){ const q=cssSize(); return view.cx+","+view.cy+","+view.scale+","+q.w+","+q.h; }
-function heatAsyncPossible(){ return !!(state.region && state.hasResult && state.points.length && !S.band && S.mode!=="closest" && !state.region.grid && !state.region.islands); }
-function heatAsyncOK(){ return !!(state.region && state.hasResult && state.points.length && !S.band && S.mode!=="closest" && !state.region.grid && !state.region.islands && !reuseHeatOnce && (!heatCache || (heatCache.key===heatKey() && heatCache.sig!==heatSigNow()))); }
+function heatAsyncPossible(){ return !!(state.region && state.hasResult && state.points.length && !S.band && !state.region.grid && !state.region.islands); }
+function heatAsyncOK(){ return !!(state.region && state.hasResult && state.points.length && !S.band && !state.region.grid && !state.region.islands && !reuseHeatOnce && (!heatCache || (heatCache.key===heatKey() && heatCache.sig!==heatSigNow()))); }
 let __lastFast=0;
 let __marginJob=false, marginJob=null;
 // After the sharp redraw of the view is done, quietly compute the same heat for a 1.7x wider area around it (sliced, cancelled by
@@ -6273,7 +6419,7 @@ function startBgJob(W,H,m,key){
     if(!r.done){ __requeue(step,r.value); return; }
     if(bgJob===job) bgJob=null;
     const o=job.cap.out;
-    if(o && heatKey()===job.key){ heatBg={key:job.key, canvas:o.canvas, wx:o.wx, wy:o.wy, ww:o.ww, wh:o.wh, scale:job.scale};
+    if(o && heatKey()===job.key){ heatBg={key:job.key, canvas:o.canvas, wx:o.wx, wy:o.wy, ww:o.ww, wh:o.wh, scale:job.scale, raw:o.raw||null};
       if(heatJob){ try{ const q=cssSize(); drawScene(ctx,q.w,q.h,view.scale,12e6*((state.region.id==="world")?12:1)*((S.mode==="closest")?3:1),Math.max(0.62,Math.min(1,q.w/900)),8,true); }catch(e){} } }
   };
   __mcQ.push(step); __mc.port2.postMessage(0);
@@ -6298,7 +6444,7 @@ function startHeatJob(W,H,scale,budget,m,minStep){
     if(!r.done){ __requeue(step,r.value); return; }
     if(heatJob===job) heatJob=null; PERF.job=Math.round(performance.now()-PERF.t0); PERF.fromInput=Math.round(performance.now()-__lastFast);
     const o=job.cap.out;
-    if(o){ heatCache={key:job.key,sig:job.sig,canvas:o.canvas,wx:o.wx,wy:o.wy,ww:o.ww,wh:o.wh}; reuseHeatOnce=true; __asyncFinish=true; }
+    if(o){ heatCache={key:job.key,sig:job.sig,canvas:o.canvas,wx:o.wx,wy:o.wy,ww:o.ww,wh:o.wh,raw:o.raw||null}; reuseHeatOnce=true; __asyncFinish=true; }
     requestRender(false,true);
     setTimeout(()=>{ if(!heatJob) startMarginJob(W,H,scale,budget,m,minStep); },250);
   };
@@ -6375,7 +6521,7 @@ function* drawSceneInnerGen(g,W,H,scale,budget,m,minStep,fast){
   g.clip();
 
   if(state.hasResult && state.points.length && !__landOnly){
-    let heat=null, hx0, hy0, hw, hh, bandField=null, worldFine=null;
+    let heat=null, hx0, hy0, hw, hh, bandField=null, worldFine=null, rawF=null, rawW=0, rawH=0;
     const hKey=heatKey(); let usedCache=false;
     const hSig=view.cx+","+view.cy+","+scale+","+W+","+H;
     if((fast || (reuseHeatOnce && heatCache && heatCache.sig===hSig)) && !heatCapture && heatCache && heatCache.key===hKey){
@@ -6436,7 +6582,12 @@ function* drawSceneInnerGen(g,W,H,scale,budget,m,minStep,fast){
         const nPts=state.points.length;
         const distArrs=targets.map(t=>{
           const arr=new Float64Array(nPts);
-          for(let i=0;i<nPts;i++){ const p=state.points[i]; arr[i]=p.vec ? euclidean(t.vec,p.vec) : Infinity; }
+          const __W=x=>(1/(1+Math.exp(-7*(x-0.5)))-0.0293)/0.9414;
+          for(let i=0;i<nPts;i++){ const p=state.points[i];
+            if(p.auPm!==undefined){   // Australian census anchor: same rule as the distance heatmap, evaluated for THIS target -> the red/blue areas follow the heat map's shape
+              const eE=euclidean(t.vec,p.auE)+state.auLow(p.auPm)*state.auDEB*(1-__W(1-p.auPm)), eB=euclidean(t.vec,POP_VEC[203])+state.auDEB*(1-__W(p.auPm));
+              arr[i]=eB<eE?eB:eE; }
+            else arr[i]=p.vec ? euclidean(t.vec,p.vec) : Infinity; }
           return arr;
         });
         const minDistArr=new Float64Array(nPts).fill(Infinity);
@@ -6449,7 +6600,34 @@ function* drawSceneInnerGen(g,W,H,scale,budget,m,minStep,fast){
         for(let i=0;i<nPts;i++) state.points[i].dist=minDistArr[i];
         const cl2=clusterPointsMulti(x0,y0,x1,y1,Math.max((x1-x0)/(W/step0),(y1-y0)/(H/step0)),distArrs);
         const msk2=landMask(land,W,H,gw,gh);
-        const fields=cl2.lm ? buildFieldWorld(cl2,gw,gh,x0,y0,dxw,dyw,msk2,true) : buildFieldMulti(cl2,gw,gh,x0,y0,dxw,dyw,msk2);
+        let fields;
+        // World/S.America at 1px: the IDW fields are smooth, so they are computed on a 3x coarser grid (9x fewer pixels) and bilinearly
+        // upsampled to the fine grid BEFORE the argmin -> the territory borders stay 1px-sharp but the heavy part costs ~1/9.
+        const cS=(worldSharp && gw*gh>300000 && step<=1.01) ? 3 : 1;
+        if(cS===1){ fields=yield* bfSlicedMulti(cl2,gw,gh,x0,y0,dxw,dyw,msk2); }
+        else {
+          const gwc=Math.max(2,Math.ceil(W/(step*cS))+1), ghc=Math.max(2,Math.ceil(H/(step*cS))+1);
+          const dxc=(x1-x0)/(gwc-1), dyc=(y1-y0)/(ghc-1);
+          const mskC=landMask(land,W,H,gwc,ghc);
+          const fc=yield* bfSlicedMulti(cl2,gwc,ghc,x0,y0,dxc,dyc,mskC);
+          const vF=state.maxDist, kx=dxw/dxc, ky=dyw/dyc;
+          const ix0=new Int32Array(gw), ix1=new Int32Array(gw), fx=new Float32Array(gw);
+          for(let gx=0;gx<gw;gx++){ const u=Math.min(gwc-1,gx*kx), i0=Math.min(gwc-2,Math.floor(u)); ix0[gx]=i0; ix1[gx]=i0+1; fx[gx]=u-i0; }
+          fields=[]; for(let q=0;q<fc.length;q++) fields.push(new Float32Array(gw*gh));
+          for(let gy=0;gy<gh;gy++){
+            if(__sliceJob && performance.now()-__sliceJob.sliceStart>__sliceJob.budget) yield* yieldNow();
+            const v=Math.min(ghc-1,gy*ky), j0=Math.min(ghc-2,Math.floor(v)), fy=v-j0, r0=j0*gwc, r1=(j0+1)*gwc, ro=gy*gw;
+            for(let q=0;q<fc.length;q++){
+              const F=fc[q], O=fields[q];
+              for(let gx=0;gx<gw;gx++){
+                if(!msk2[ro+gx]){ O[ro+gx]=vF; continue; }
+                const a0=ix0[gx], a1=ix1[gx], t=fx[gx];
+                const top=F[r0+a0]*(1-t)+F[r0+a1]*t, bot=F[r1+a0]*(1-t)+F[r1+a1]*t;
+                O[ro+gx]=top*(1-fy)+bot*fy;
+              }
+            }
+          }
+        }
         const n=gw*gh;
         // Winner-take-all (each pixel gets the single nearest target's flat
         // colour) drew a clean but hard edge wherever two territories met.
@@ -6572,7 +6750,7 @@ function* drawSceneInnerGen(g,W,H,scale,budget,m,minStep,fast){
                 let r=v+amt*(v-sm);
                 // never overshoot the local neighbourhood range: sharpens the edge without painting a red/blue ring around it
                 let mn=n0,mx=n0; if(n1<mn)mn=n1; else if(n1>mx)mx=n1; if(n2<mn)mn=n2; else if(n2>mx)mx=n2; if(n3<mn)mn=n3; else if(n3>mx)mx=n3; if(v<mn)mn=v; else if(v>mx)mx=v; if(n5<mn)mn=n5; else if(n5>mx)mx=n5; if(n6<mn)mn=n6; else if(n6>mx)mx=n6; if(n7<mn)mn=n7; else if(n7>mx)mx=n7; if(n8<mn)mn=n8; else if(n8>mx)mx=n8;
-                if(mn<lo)mn=lo; if(mx>hi)mx=hi;
+                // (no clamp to lo/hi here: the stored field keeps real values so the live Max/Min sliders can recolour it; display clamps t anyway)
                 out[y*gw1+x]= r<mn?mn:(r>mx?mx:r);
               }
             }
@@ -6585,7 +6763,7 @@ function* drawSceneInnerGen(g,W,H,scale,budget,m,minStep,fast){
               d2[k*4]=RAMPX[idx*3]; d2[k*4+1]=RAMPX[idx*3+1]; d2[k*4+2]=RAMPX[idx*3+2]; d2[k*4+3]=S.atlas?atlasAlpha(t):255;
             }
             sctx2.putImageData(img2,0,0);
-            worldFine={canvas:small2,gw2:gw1,gh2:gh1,fx:W/(gw1-1),fy:H/(gh1-1)};
+            worldFine={canvas:small2,gw2:gw1,gh2:gh1,fx:W/(gw1-1),fy:H/(gh1-1)}; rawF=out; rawW=gw1; rawH=gh1;
           }
           for(let i=0;i<fld.length;i++){
             let t=(fld[i]-state.minDist)/range;
@@ -6593,6 +6771,7 @@ function* drawSceneInnerGen(g,W,H,scale,budget,m,minStep,fast){
             const idx=(t*255)|0;
             data[i*4]=RAMPX[idx*3]; data[i*4+1]=RAMPX[idx*3+1]; data[i*4+2]=RAMPX[idx*3+2]; data[i*4+3]=S.atlas?atlasAlpha(t):255;
           }
+          if(!worldFine){ rawF=fld; rawW=gw; rawH=gh; }
         }
       }
       sctx.putImageData(img,0,0);
@@ -6600,8 +6779,8 @@ function* drawSceneInnerGen(g,W,H,scale,budget,m,minStep,fast){
       hx0=-step/2; hy0=-step/2; hw=gw*step; hh=gh*step;
       if(worldFine){ heat=worldFine.canvas; hx0=-worldFine.fx/2; hy0=-worldFine.fy/2; hw=worldFine.gw2*worldFine.fx; hh=worldFine.gh2*worldFine.fy; }
       if(bandField){ heat=renderBandImage(bandField.field,gw,gh,W,H,g,fast); hx0=0; hy0=0; hw=W; hh=H; }
-      if(!fast && !bandField && g===ctx && heat){ heatCache={key:hKey,sig:hSig,canvas:heat,wx:(hx0-ox)/scale,wy:(hy0-oy)/scale,ww:hw/scale,wh:hh/scale}; }
-      if(heatCapture && heat && !bandField){ heatCapture.out={canvas:heat,wx:(hx0-ox)/scale,wy:(hy0-oy)/scale,ww:hw/scale,wh:hh/scale}; g.restore(); g.restore(); return; }
+      if(!fast && !bandField && g===ctx && heat){ heatCache={key:hKey,sig:hSig,canvas:heat,wx:(hx0-ox)/scale,wy:(hy0-oy)/scale,ww:hw/scale,wh:hh/scale,raw:__mkRaw(rawF,rawW,rawH,heat)}; }
+      if(heatCapture && heat && !bandField){ heatCapture.out={canvas:heat,wx:(hx0-ox)/scale,wy:(hy0-oy)/scale,ww:hw/scale,wh:hh/scale,raw:__mkRaw(rawF,rawW,rawH,heat)}; g.restore(); g.restore(); return; }
     }
 
     // Solid land-coloured base fill, laid down before anything else. The
